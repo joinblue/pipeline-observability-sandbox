@@ -8,7 +8,7 @@ type TabId = 'dag' | 'pit' | 'sandbox';
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: 'dag', label: 'Tab 1 · ETL & Data Ports' },
-  { id: 'pit', label: 'Tab 2 · Point-in-Time 防漏檢視' },
+  { id: 'pit', label: 'Tab 2 · Point-in-Time Audit' },
   { id: 'sandbox', label: 'Tab 3 · Operator Sandbox' },
 ];
 
