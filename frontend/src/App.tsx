@@ -79,7 +79,7 @@ export default function App() {
           <nav className="flex flex-wrap gap-2">
             {[
               { id: 'dag' as TabId, label: 'Tab 1 · ETL & Data Ports' },
-              { id: 'pit' as TabId, label: 'Tab 2 · Point-in-Time 防漏檢視' },
+              { id: 'pit' as TabId, label: 'Tab 2 · Point-in-Time Audit' },
               { id: 'sandbox' as TabId, label: 'Tab 3 · Operator Sandbox' },
             ].map((t) => (
               <button
