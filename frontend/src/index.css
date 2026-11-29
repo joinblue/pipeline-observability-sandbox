@@ -2,9 +2,66 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-dark: #1b1916;
+  --bg-panel: #25221e;
+  --bg-card: #2f2b25;
+  --bg-hover: #3a352d;
+  --bg-code: #161412;
+  --border-rock: #463f35;
+  --border-gold: rgba(232, 184, 109, 0.42);
+  --text-main: #f2eadf;
+  --text-muted: #b5a998;
+  --gold-bright: #f3c878;
+  --gold-warm: #d99f4e;
+  --patina: #4d8f8b;
+  --patina-bright: #68b5b0;
+}
+
 body {
-  background-color: #0B0F17;
-  color: #E2E8F0;
+  background-color: var(--bg-dark);
+  color: var(--text-main);
+  background-image:
+    radial-gradient(ellipse 80% 55% at 12% 0%, rgba(217, 159, 78, 0.12) 0%, transparent 62%),
+    radial-gradient(ellipse 60% 45% at 92% 8%, rgba(77, 143, 139, 0.09) 0%, transparent 58%),
+    linear-gradient(to right, rgba(232, 184, 109, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(232, 184, 109, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 120px 120px, 120px 120px;
+  background-attachment: fixed;
+}
+
+.netark-topbar {
+  background: linear-gradient(180deg, rgba(37, 34, 30, 0.97) 0%, rgba(27, 25, 22, 0.94) 100%);
+  border-bottom: 1px solid var(--border-rock);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+}
+
+.netark-section-card {
+  background-color: var(--bg-panel);
+  border: 1px solid var(--border-rock);
+  border-top: 2px solid var(--border-gold);
+}
+
+.netark-kpi-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-rock);
+  border-left: 3px solid var(--gold-warm);
+}
+
+.netark-tab-active {
+  background: linear-gradient(135deg, rgba(217, 159, 78, 0.22) 0%, rgba(77, 143, 139, 0.22) 100%);
+  color: var(--gold-bright);
+  border-color: var(--gold-warm);
+  box-shadow: inset 0 1px 0 rgba(243, 200, 120, 0.18);
+}
+
+.netark-flow-canvas {
+  background: radial-gradient(
+    ellipse 75% 65% at 20% 18%,
+    rgba(217, 159, 78, 0.09) 0%,
+    rgba(77, 143, 139, 0.05) 48%,
+    #161412 100%
+  );
 }
 
 .react-flow__node {
@@ -12,7 +69,17 @@ body {
 }
 
 .react-flow__controls button {
-  background: #111827 !important;
-  color: #E2E8F0 !important;
-  border-color: #1F2937 !important;
+  background: #25221e !important;
+  color: #f2eadf !important;
+  border-color: #463f35 !important;
+}
+
+.react-flow__controls button:hover {
+  background: #3a352d !important;
+  color: #f3c878 !important;
+}
+
+.react-flow__attribution {
+  background: rgba(22, 20, 18, 0.8) !important;
+  color: #786e60 !important;
 }

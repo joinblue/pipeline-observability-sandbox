@@ -1,7 +1,11 @@
 """Pure mathematical, strictly causal vectorized quant operators.
 
 Every operator at index T strictly uses observations in slice [0 .. T] only.
-Zero future information leakage by construction.
+- Baseline comparison operators (rolling_zscore, passive_sell_exhaustion) use
+  strictly trailing [T-W .. T-1] baselines via shift(1) to eliminate self-inclusion
+  masking ceilings.
+- Zero .fillna(0.0) fabrication: warmup windows and zero-variance / zero-baseline
+  regimes explicitly emit NaN (serialized as JSON null).
 """
 
 from __future__ import annotations
@@ -9,13 +13,22 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+EPSILON = 1e-12
+
 
 def compute_rolling_zscore(series: pd.Series, window: int = 20) -> pd.Series:
-    """Causal rolling Z-score: (x_t - mean_{t-w+1..t}) / std_{t-w+1..t}."""
-    mean = series.rolling(window=window, min_periods=max(3, window // 2)).mean()
-    std = series.rolling(window=window, min_periods=max(3, window // 2)).std(ddof=0)
-    z = (series - mean) / std.replace(0.0, np.nan)
-    return z.fillna(0.0).round(4)
+    """Strictly trailing causal Z-score: (x_T - mean_{T-W..T-1}) / std_{T-W..T-1} (ddof=1).
+
+    Emits NaN for i < window (insufficient prior observations) and when std < 1e-12.
+    """
+    if window < 2:
+        raise ValueError(f"window must be >= 2 for ddof=1 sample std, got {window}")
+    shifted = series.astype(float).shift(1)
+    mean = shifted.rolling(window=window, min_periods=window).mean()
+    std = shifted.rolling(window=window, min_periods=window).std(ddof=1)
+    safe_std = std.where(std >= EPSILON, np.nan)
+    z = (series.astype(float) - mean) / safe_std
+    return z.replace([np.inf, -np.inf], np.nan).round(6)
 
 
 def compute_bsr_concentration(
@@ -25,18 +38,19 @@ def compute_bsr_concentration(
 ) -> pd.Series:
     """Causal BSR Top-5 clean broker net concentration (F_BSR_Conc, %).
 
-    Filters out warrant-hedge and day-trade noise branches before computing daily
-    Top-5 net buy sum minus Top-5 net sell sum divided by daily volume, then
-    applies a strictly causal rolling mean.
+    Filters out warrant-hedge and day-trade noise branches, computes daily
+    (Top-5 net buy - Top-5 net sell) / volume * 100, and applies a strictly
+    warmup-aware rolling mean (min_periods=window, NaN during warmup).
     """
     clean = df_brokers[(~df_brokers["is_warrant_hedge"]) & (~df_brokers["is_day_trade"])]
+    vol_col = "raw_volume" if "raw_volume" in df_ohlcv.columns else "volume"
+    vol_by_date = dict(zip(df_ohlcv["date"], df_ohlcv[vol_col]))
     daily_conc = []
-    vol_by_date = dict(zip(df_ohlcv["date"], df_ohlcv["volume"]))
 
     for d in df_ohlcv["date"]:
         sub = clean[clean["date"] == d]
-        vol = max(1, float(vol_by_date[d]))
-        if sub.empty:
+        vol = float(vol_by_date[d])
+        if sub.empty or vol <= 0.0:
             daily_conc.append(0.0)
             continue
         nets = np.sort(sub["net_lots"].to_numpy(dtype=float))
@@ -45,7 +59,7 @@ def compute_bsr_concentration(
         daily_conc.append(((top5_buy - top5_sell) / vol) * 100.0)
 
     s = pd.Series(daily_conc, index=df_ohlcv.index, dtype=float)
-    return s.rolling(window=window, min_periods=1).mean().round(4)
+    return s.rolling(window=window, min_periods=window).mean().round(6)
 
 
 def compute_passive_selling_exhaustion(
@@ -53,11 +67,10 @@ def compute_passive_selling_exhaustion(
     df_brokers: pd.DataFrame,
     window: int = 10,
 ) -> pd.Series:
-    """Causal Passive Selling Exhaustion (F_PSE) indicator.
+    """Causal Passive Selling Exhaustion (F_PSE) against trailing [T-W .. T-1] baseline.
 
-    Measures the decay of net selling pressure from distributor branches relative
-    to their trailing rolling baseline, scaled by causal price stabilization.
-    Higher positive values indicate seller exhaustion (supply drying up).
+    Measures 1 - (sell_pressure_T / trailing_mean_{T-W..T-1}), clipped to [-2.0, 2.0].
+    Emits NaN during warmup (i < window) or when trailing baseline < 1e-12.
     """
     clean = df_brokers[(~df_brokers["is_warrant_hedge"]) & (~df_brokers["is_day_trade"])]
     sell_pressure = []
@@ -70,11 +83,17 @@ def compute_passive_selling_exhaustion(
         sell_pressure.append(float(neg))
 
     sp = pd.Series(sell_pressure, index=df_ohlcv.index, dtype=float)
-    baseline = sp.rolling(window=window, min_periods=max(3, window // 2)).mean()
-    # Exhaustion ratio: 1 - (current_sell / trailing_baseline), clipped to [-2, 2]
-    ratio = 1.0 - (sp / baseline.replace(0.0, np.nan))
-    exhaustion = ratio.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-2.0, 2.0)
-    return exhaustion.rolling(window=3, min_periods=1).mean().round(4)
+    baseline = sp.shift(1).rolling(window=window, min_periods=window).mean()
+    safe_baseline = baseline.where(baseline >= EPSILON, np.nan)
+    ratio = 1.0 - (sp / safe_baseline)
+    exhaustion = ratio.replace([np.inf, -np.inf], np.nan).clip(-2.0, 2.0)
+    return exhaustion.round(6)
+
+
+# Concise aliases matching specification signatures
+rolling_zscore = compute_rolling_zscore
+bsr_concentration = compute_bsr_concentration
+passive_sell_exhaustion = compute_passive_selling_exhaustion
 
 
 def compute_all_operators(
@@ -83,13 +102,13 @@ def compute_all_operators(
     z_window: int = 20,
     bsr_window: int = 10,
 ) -> pd.DataFrame:
-    """Compute all causal operators on dividend-adjusted close series."""
+    """Compute all causal operators on PIT-adjusted close series."""
     out = pd.DataFrame(index=df_ohlcv.index)
     out["rolling_zscore"] = compute_rolling_zscore(df_ohlcv["adj_close"], window=z_window)
     out["bsr_conc"] = compute_bsr_concentration(df_ohlcv, df_brokers, window=bsr_window)
     out["passive_sell_exhaustion"] = compute_passive_selling_exhaustion(
         df_ohlcv, df_brokers, window=bsr_window
     )
-    out["ma10"] = df_ohlcv["adj_close"].rolling(window=10, min_periods=1).mean().round(2)
-    out["ma20"] = df_ohlcv["adj_close"].rolling(window=20, min_periods=1).mean().round(2)
+    out["ma10"] = df_ohlcv["adj_close"].rolling(window=10, min_periods=10).mean().round(4)
+    out["ma20"] = df_ohlcv["adj_close"].rolling(window=20, min_periods=20).mean().round(4)
     return out

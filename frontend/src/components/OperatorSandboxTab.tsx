@@ -1,205 +1,194 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { BrokerProfile, DailyRecord } from '../types';
+import { BrokerProfile, DailyRecord, OperatorRefW20 } from '../types';
+import {
+  computeMaxDrift,
+  computeOperatorByKey,
+  computeRollingZScore,
+  evaluateSignals,
+  OperatorKey,
+} from '../utils/scratch_operators';
 
 interface Props {
   symbol: string;
   series: DailyRecord[];
   brokers: BrokerProfile[];
+  operatorRef: OperatorRefW20;
 }
 
-type OperatorKey = 'rolling_zscore' | 'bsr_conc' | 'passive_sell_exhaustion';
+const COOLDOWN_OPTIONS = [1, 3, 5, 10] as const;
+const GATE_X_SYMBOL =
+  'path://M2,0 L5,3 L8,0 L10,2 L7,5 L10,8 L8,10 L5,7 L2,10 L0,8 L3,5 L0,2 Z';
 
-function computeLiveOperator(
-  series: DailyRecord[],
-  op: OperatorKey,
-  windowSize: number
-): number[] {
-  const n = series.length;
-  const out = new Array<number>(n).fill(0);
-
-  if (op === 'rolling_zscore') {
-    const minP = Math.max(3, Math.floor(windowSize / 2));
-    for (let i = 0; i < n; i++) {
-      const start = Math.max(0, i - windowSize + 1);
-      const count = i - start + 1;
-      if (count < minP) continue;
-      let sum = 0;
-      for (let j = start; j <= i; j++) sum += series[j].adj_close;
-      const mean = sum / count;
-      let varSum = 0;
-      for (let j = start; j <= i; j++) varSum += (series[j].adj_close - mean) ** 2;
-      const std = Math.sqrt(varSum / count);
-      out[i] = std > 1e-9 ? Number(((series[i].adj_close - mean) / std).toFixed(4)) : 0;
-    }
-    return out;
-  }
-
-  if (op === 'bsr_conc') {
-    for (let i = 0; i < n; i++) {
-      const start = Math.max(0, i - windowSize + 1);
-      let sum = 0;
-      for (let j = start; j <= i; j++) sum += series[j].raw_daily_conc;
-      out[i] = Number((sum / (i - start + 1)).toFixed(4));
-    }
-    return out;
-  }
-
-  // passive_sell_exhaustion
-  const rawExh = new Array<number>(n).fill(0);
-  const minP = Math.max(3, Math.floor(windowSize / 2));
-  for (let i = 0; i < n; i++) {
-    const start = Math.max(0, i - windowSize + 1);
-    const count = i - start + 1;
-    if (count < minP) continue;
-    let sum = 0;
-    for (let j = start; j <= i; j++) sum += series[j].daily_sell_pressure;
-    const baseline = sum / count;
-    if (baseline > 1e-9) {
-      rawExh[i] = Math.max(-2, Math.min(2, 1 - series[i].daily_sell_pressure / baseline));
-    }
-  }
-  for (let i = 0; i < n; i++) {
-    const start = Math.max(0, i - 2);
-    let sum = 0;
-    for (let j = start; j <= i; j++) sum += rawExh[j];
-    out[i] = Number((sum / (i - start + 1)).toFixed(4));
-  }
-  return out;
-}
-
-export const OperatorSandboxTab: React.FC<Props> = ({ symbol, series, brokers }) => {
+export const OperatorSandboxTab: React.FC<Props> = ({
+  symbol,
+  series,
+  brokers,
+  operatorRef,
+}) => {
   const [operator, setOperator] = useState<OperatorKey>('rolling_zscore');
   const [windowSize, setWindowSize] = useState<number>(20);
   const [threshold, setThreshold] = useState<number>(1.5);
+  const [cooldownDays, setCooldownDays] = useState<number>(5);
   const chartRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
 
   const values = useMemo(
-    () => computeLiveOperator(series, operator, windowSize),
+    () => computeOperatorByKey(series, operator, windowSize),
     [series, operator, windowSize]
   );
 
-  const stats = useMemo(() => {
-    let longCount = 0;
-    let shortCount = 0;
-    let hitCount = 0;
-    let evalCount = 0;
-    values.forEach((v, i) => {
-      if (v >= threshold) {
-        longCount++;
-        if (i + 5 < series.length) {
-          evalCount++;
-          if (series[i + 5].adj_close > series[i].adj_close) hitCount++;
-        }
-      } else if (v <= -threshold) {
-        shortCount++;
-      }
-    });
-    return {
-      longCount,
-      shortCount,
-      densityPct: (((longCount + shortCount) / series.length) * 100).toFixed(1),
-      hitRatePct: evalCount > 0 ? ((hitCount / evalCount) * 100).toFixed(1) : 'N/A',
-    };
-  }, [values, threshold, series]);
+  const evalResult = useMemo(
+    () => evaluateSignals(series, values, threshold, cooldownDays),
+    [series, values, threshold, cooldownDays]
+  );
+
+  const parityW20Drift = useMemo(() => {
+    const jsZ20 = computeRollingZScore(
+      series.map((r) => r.adj_close),
+      operatorRef.z_window
+    );
+    return computeMaxDrift(jsZ20, operatorRef.rolling_zscore);
+  }, [series, operatorRef]);
+
+  const activeRefDrift = useMemo(() => {
+    if (operator === 'rolling_zscore' && windowSize === operatorRef.z_window) {
+      return computeMaxDrift(values, operatorRef.rolling_zscore);
+    }
+    if (operator === 'bsr_conc' && windowSize === operatorRef.bsr_window) {
+      return computeMaxDrift(values, operatorRef.bsr_conc);
+    }
+    if (operator === 'passive_sell_exhaustion' && windowSize === operatorRef.bsr_window) {
+      return computeMaxDrift(values, operatorRef.passive_sell_exhaustion);
+    }
+    return null;
+  }, [operator, windowSize, values, operatorRef]);
 
   useEffect(() => {
-    if (!chartRef.current) return;
-    if (!instanceRef.current) instanceRef.current = echarts.init(chartRef.current);
+    if (!chartRef.current || series.length === 0) return;
+    if (!instanceRef.current) {
+      instanceRef.current = echarts.init(chartRef.current);
+    }
     const chart = instanceRef.current;
 
     const dates = series.map((r) => `D${r.day_index}`);
     const prices = series.map((r) => r.adj_close);
-    const longPoints = series
-      .map((r, i) => (values[i] >= threshold ? [i, r.adj_close] : null))
-      .filter(Boolean);
+    const warmupEndIdx = Math.min(
+      series.length - 1,
+      operator === 'bsr_conc' ? Math.max(0, windowSize - 2) : Math.max(0, windowSize - 1)
+    );
 
-    chart.setOption({
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis' },
-      axisPointer: { link: [{ xAxisIndex: 'all' }] },
-      grid: [
-        { left: 52, right: 20, top: 24, height: '46%' },
-        { left: 52, right: 20, top: '62%', height: '28%' },
-      ],
-      xAxis: [
-        { type: 'category', data: dates, gridIndex: 0, axisLabel: { show: false } },
-        {
-          type: 'category',
-          data: dates,
-          gridIndex: 1,
-          axisLabel: { color: '#94A3B8', fontSize: 10 },
+    const longPoints = evalResult.executableTrades
+      .filter((t) => t.direction === 'LONG')
+      .map((t) => [t.index, t.price]);
+    const shortPoints = evalResult.executableTrades
+      .filter((t) => t.direction === 'SHORT')
+      .map((t) => [t.index, t.price]);
+    const blockedPoints = evalResult.gateSuppressed.map((g) => ({
+      value: [g.index, g.price],
+      reason: g.reason,
+    }));
+
+    const yAxisBase = {
+      type: 'value' as const,
+      scale: true,
+      splitLine: { lineStyle: { color: '#3a352d', type: 'dashed' as const } },
+      axisLabel: { color: '#b5a998', fontSize: 10 },
+    };
+
+    chart.setOption(
+      {
+        backgroundColor: 'transparent',
+        tooltip: {
+          trigger: 'axis',
+          backgroundColor: '#161412',
+          borderColor: '#463f35',
+          textStyle: { color: '#f2eadf', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
         },
-      ],
-      yAxis: [
-        { type: 'value', scale: true, gridIndex: 0, splitLine: { lineStyle: { color: '#1E293B' } }, axisLabel: { color: '#94A3B8', fontSize: 10 } },
-        { type: 'value', scale: true, gridIndex: 1, splitLine: { lineStyle: { color: '#1E293B' } }, axisLabel: { color: '#94A3B8', fontSize: 10 } },
-      ],
-      series: [
-        {
-          name: `${symbol} Adj Close`,
-          type: 'line',
-          xAxisIndex: 0,
-          yAxisIndex: 0,
-          data: prices,
-          showSymbol: false,
-          lineStyle: { color: '#06B6D4', width: 2 },
-        },
-        {
-          name: 'Long Trigger',
-          type: 'scatter',
-          xAxisIndex: 0,
-          yAxisIndex: 0,
-          data: longPoints,
-          symbolSize: 8,
-          itemStyle: { color: '#F59E0B' },
-        },
-        {
-          name: operator,
-          type: 'line',
-          xAxisIndex: 1,
-          yAxisIndex: 1,
-          data: values,
-          showSymbol: false,
-          lineStyle: { color: '#F59E0B', width: 2 },
-          markLine: {
-            symbol: 'none',
-            lineStyle: { color: '#06B6D4', type: 'dashed' },
-            data: [{ yAxis: threshold }, { yAxis: -threshold }],
+        legend: { top: 2, textStyle: { color: '#b5a998', fontSize: 10 } },
+        axisPointer: { link: [{ xAxisIndex: 'all' }] },
+        grid: [
+          { left: 54, right: 20, top: 32, height: '44%' },
+          { left: 54, right: 20, top: '61%', height: '30%' },
+        ],
+        xAxis: [
+          { type: 'category', data: dates, gridIndex: 0, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#463f35' } } },
+          { type: 'category', data: dates, gridIndex: 1, axisLine: { lineStyle: { color: '#463f35' } }, axisLabel: { color: '#b5a998', fontSize: 10 } },
+        ],
+        yAxis: [{ ...yAxisBase, gridIndex: 0 }, { ...yAxisBase, gridIndex: 1 }],
+        series: [
+          { name: `${symbol} Adj Close`, type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: prices, showSymbol: false, lineStyle: { color: '#68b5b0', width: 2 } },
+          { name: 'Executable Long', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: longPoints, symbol: 'triangle', symbolSize: 10, itemStyle: { color: '#56ad96' } },
+          { name: 'Executable Short', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: shortPoints, symbol: 'triangle', symbolRotate: 180, symbolSize: 10, itemStyle: { color: '#e8b45a' } },
+          { name: 'SUPPRESSED / BLOCKED BY GATE', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: blockedPoints, symbol: GATE_X_SYMBOL, symbolSize: 12, itemStyle: { color: '#d9534f' } },
+          {
+            name: operator,
+            type: 'line',
+            xAxisIndex: 1,
+            yAxisIndex: 1,
+            data: values,
+            connectNulls: false,
+            showSymbol: false,
+            lineStyle: { color: '#f3c878', width: 2 },
+            markLine: {
+              symbol: 'none',
+              lineStyle: { color: '#68b5b0', type: 'dashed' },
+              label: { color: '#b5a998', fontSize: 10 },
+              data: [{ yAxis: threshold }, { yAxis: -threshold }],
+            },
+            markArea: {
+              silent: true,
+              data: [
+                [
+                  {
+                    name: 'WARMUP / NaN',
+                    xAxis: dates[0],
+                    itemStyle: { color: 'rgba(120, 110, 96, 0.22)' },
+                    label: { color: '#b5a998', fontSize: 10, fontFamily: 'JetBrains Mono, monospace', position: 'insideTop' },
+                  },
+                  { xAxis: dates[warmupEndIdx] },
+                ],
+              ],
+            },
           },
-        },
-      ],
-    });
+        ],
+      },
+      true
+    );
 
     const onResize = () => chart.resize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [series, values, threshold, operator, symbol]);
+  }, [series, values, evalResult, threshold, operator, symbol, windowSize]);
+
+  const displayDrift = activeRefDrift ?? parityW20Drift;
+  const driftLabel = activeRefDrift !== null ? `Active W=${windowSize}` : `Ref Z W=${operatorRef.z_window}`;
 
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="rounded-xl netark-section-card p-4 grid grid-cols-1 md:grid-cols-4 gap-4">
         <div>
-          <label className="text-xs font-mono text-slate-400 block mb-1.5">Operator</label>
+          <label className="text-xs font-mono text-parchment-muted block mb-1.5">Operator</label>
           <select
             value={operator}
             onChange={(e) => {
               const next = e.target.value as OperatorKey;
               setOperator(next);
+              setWindowSize(next === 'rolling_zscore' ? 20 : 10);
               setThreshold(next === 'rolling_zscore' ? 1.5 : next === 'bsr_conc' ? 4.0 : 0.35);
             }}
-            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-cyan-300"
+            className="w-full bg-rock-code border border-rock-border rounded-lg px-3 py-2 text-xs font-mono text-gold-bright focus:outline-none focus:border-gold-warm"
           >
-            <option value="rolling_zscore">Rolling Z-Score (Price)</option>
+            <option value="rolling_zscore">Rolling Z-Score (shift(1), ddof=1)</option>
             <option value="bsr_conc">BSR Chip Concentration (%)</option>
-            <option value="passive_sell_exhaustion">Passive Selling Exhaustion</option>
+            <option value="passive_sell_exhaustion">Passive Selling Exhaustion (shift(1))</option>
           </select>
         </div>
+
         <div>
-          <label className="text-xs font-mono text-slate-400 flex justify-between mb-1.5">
+          <label className="text-xs font-mono text-parchment-muted flex justify-between mb-1.5">
             <span>Causal Window</span>
-            <span className="text-amber-400">{windowSize}D</span>
+            <span className="text-gold-bright">{windowSize}D</span>
           </label>
           <input
             type="range"
@@ -207,13 +196,14 @@ export const OperatorSandboxTab: React.FC<Props> = ({ symbol, series, brokers })
             max={40}
             value={windowSize}
             onChange={(e) => setWindowSize(Number(e.target.value))}
-            className="w-full accent-cyan-400"
+            className="w-full accent-patina-bright cursor-pointer"
           />
         </div>
+
         <div>
-          <label className="text-xs font-mono text-slate-400 flex justify-between mb-1.5">
+          <label className="text-xs font-mono text-parchment-muted flex justify-between mb-1.5">
             <span>Signal Threshold (±)</span>
-            <span className="text-amber-400">{threshold.toFixed(2)}</span>
+            <span className="text-gold-bright">{threshold.toFixed(2)}</span>
           </label>
           <input
             type="range"
@@ -222,63 +212,114 @@ export const OperatorSandboxTab: React.FC<Props> = ({ symbol, series, brokers })
             step={0.1}
             value={threshold}
             onChange={(e) => setThreshold(Number(e.target.value))}
-            className="w-full accent-amber-500"
+            className="w-full accent-gold-warm cursor-pointer"
           />
+        </div>
+
+        <div>
+          <label className="text-xs font-mono text-parchment-muted block mb-1.5">
+            Cooldown State Machine
+          </label>
+          <div className="grid grid-cols-4 gap-1.5 font-mono text-xs">
+            {COOLDOWN_OPTIONS.map((cd) => (
+              <button
+                key={cd}
+                onClick={() => setCooldownDays(cd)}
+                className={`py-1.5 rounded border transition ${
+                  cooldownDays === cd
+                    ? 'netark-tab-active font-semibold'
+                    : 'bg-rock-code text-parchment-muted border-rock-border hover:bg-rock-hover'
+                }`}
+              >
+                {cd}D
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono">
-        <div className="rounded-lg border border-slate-800 bg-[#111827] p-3">
-          <div className="text-[11px] text-slate-400">Long Triggers (&gt;= +Th)</div>
-          <div className="text-xl font-bold text-amber-400 mt-1">{stats.longCount}</div>
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 font-mono">
+        <div className="rounded-lg netark-kpi-card p-3">
+          <div className="text-[11px] text-parchment-muted">Raw Exceedances</div>
+          <div className="text-xl font-bold text-parchment mt-1">{evalResult.rawTotalCount}</div>
+          <div className="text-[10px] text-parchment-muted mt-0.5">
+            L:{evalResult.rawLongCount} · S:{evalResult.rawShortCount}
+          </div>
         </div>
-        <div className="rounded-lg border border-slate-800 bg-[#111827] p-3">
-          <div className="text-[11px] text-slate-400">Short Triggers (&lt;= -Th)</div>
-          <div className="text-xl font-bold text-cyan-400 mt-1">{stats.shortCount}</div>
+
+        <div className="rounded-lg netark-kpi-card p-3">
+          <div className="text-[11px] text-parchment-muted">Executable Trades ({cooldownDays}D CD)</div>
+          <div className="text-xl font-bold text-patina-bright mt-1">
+            {evalResult.executableTrades.length}
+          </div>
+          <div className="text-[10px] text-parchment-muted mt-0.5">
+            L:{evalResult.executableLongCount} · S:{evalResult.executableShortCount} · Deduped:{evalResult.cooldownSuppressedCount}
+          </div>
         </div>
-        <div className="rounded-lg border border-slate-800 bg-[#111827] p-3">
-          <div className="text-[11px] text-slate-400">Signal Density</div>
-          <div className="text-xl font-bold text-slate-100 mt-1">{stats.densityPct}%</div>
+
+        <div className="rounded-lg netark-kpi-card p-3">
+          <div className="text-[11px] text-parchment-muted">Gate-Suppressed Signals</div>
+          <div className="text-xl font-bold text-danger-red mt-1">
+            {evalResult.gateSuppressed.length}
+          </div>
+          <div className="text-[10px] text-parchment-muted mt-0.5">
+            {evalResult.gateSuppressed.length > 0 ? 'BLOCKED BY GATE' : 'Zero Gate Collisions'}
+          </div>
         </div>
-        <div className="rounded-lg border border-slate-800 bg-[#111827] p-3">
-          <div className="text-[11px] text-slate-400">T+5 Synthetic Hit Rate</div>
-          <div className="text-xl font-bold text-emerald-400 mt-1">{stats.hitRatePct}%</div>
+
+        <div className="rounded-lg netark-kpi-card p-3">
+          <div className="text-[11px] text-parchment-muted">T+1 Open → T+5 Close Hit</div>
+          <div className="text-xl font-bold text-verified mt-1">{evalResult.hitRateDisplay}</div>
+          <div className="text-[10px] text-parchment-muted mt-0.5">
+            L:{evalResult.longHitRateDisplay} · S:{evalResult.shortHitRateDisplay} (N={evalResult.evalCount})
+          </div>
+        </div>
+
+        <div className="rounded-lg netark-kpi-card p-3">
+          <div className="text-[11px] text-parchment-muted">Python ↔ JS Max Drift</div>
+          <div className="text-xl font-bold text-gold-bright mt-1">
+            {Number.isFinite(displayDrift) ? displayDrift.toExponential(1) : 'ERR'}
+          </div>
+          <div className="text-[10px] text-verified mt-0.5">
+            {driftLabel} · {displayDrift < 1e-5 ? 'PARITY < 1e-5' : 'DRIFT ALERT'}
+          </div>
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-8 rounded-xl border border-slate-800 bg-[#111827] p-4">
-          <div ref={chartRef} className="w-full h-[420px]" />
+        <div className="lg:col-span-8 rounded-xl netark-section-card p-4">
+          <div ref={chartRef} className="w-full h-[430px]" />
         </div>
-        <div className="lg:col-span-4 rounded-xl border border-slate-800 bg-[#111827] p-4 max-h-[452px] overflow-y-auto">
-          <h4 className="text-xs font-mono uppercase tracking-wider text-slate-400 mb-2">
+
+        <div className="lg:col-span-4 rounded-xl netark-section-card p-4 max-h-[462px] overflow-y-auto">
+          <h4 className="text-xs font-mono uppercase tracking-wider text-parchment-muted mb-2">
             Synthetic Broker Net Flows (BRK_01 ~ BRK_15)
           </h4>
           <table className="w-full text-xs font-mono">
-            <thead className="text-slate-400 border-b border-slate-800">
+            <thead className="text-parchment-muted border-b border-rock-border">
               <tr>
                 <th className="py-1.5 text-left">Broker</th>
                 <th className="py-1.5 text-right">Net Lots</th>
                 <th className="py-1.5 text-right">VWAP</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/70">
+            <tbody className="divide-y divide-rock-border/60">
               {brokers.map((b) => (
-                <tr key={b.broker_id}>
-                  <td className="py-1.5 text-cyan-300">
+                <tr key={b.broker_id} className="hover:bg-rock-hover/40">
+                  <td className="py-1.5 text-patina-bright">
                     {b.broker_id}
                     {b.is_warrant_hedge && (
-                      <span className="ml-1.5 text-[10px] text-slate-500">[Hedge]</span>
+                      <span className="ml-1.5 text-[10px] text-archived">[Hedge]</span>
                     )}
                   </td>
                   <td
                     className={`py-1.5 text-right ${
-                      b.net_lots >= 0 ? 'text-amber-400' : 'text-rose-400'
+                      b.net_lots >= 0 ? 'text-gold-bright' : 'text-danger-red'
                     }`}
                   >
                     {b.net_lots >= 0 ? `+${b.net_lots}` : b.net_lots}
                   </td>
-                  <td className="py-1.5 text-right text-slate-300">{b.avg_vwap.toFixed(2)}</td>
+                  <td className="py-1.5 text-right text-parchment">{b.avg_vwap.toFixed(2)}</td>
                 </tr>
               ))}
             </tbody>
