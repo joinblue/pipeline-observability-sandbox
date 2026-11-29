@@ -16,6 +16,21 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
+try:
+    from .scratch_market_ports import (
+        generate_broker_rows,
+        generate_credit_sbl,
+        generate_etf_flows,
+        generate_institutional_flows,
+    )
+except ImportError:
+    from scratch_market_ports import (  # type: ignore[no-redef]
+        generate_broker_rows,
+        generate_credit_sbl,
+        generate_etf_flows,
+        generate_institutional_flows,
+    )
+
 
 TICKERS = ["SYN_01", "SYN_02", "SYN_03"]
 BROKERS = [f"BRK_{i:02d}" for i in range(1, 16)]
@@ -70,6 +85,8 @@ class SyntheticMarketBundle:
     dates: List[str]
     ohlcv: Dict[str, pd.DataFrame]
     institutional: Dict[str, pd.DataFrame]
+    credit_sbl: Dict[str, pd.DataFrame]
+    etf_flows: Dict[str, pd.DataFrame]
     brokers: Dict[str, pd.DataFrame]
     dividends: List[Dict[str, Any]]
     corporate_actions: Dict[str, List[Dict[str, Any]]]
@@ -168,6 +185,7 @@ def _build_corp_action_records(
         "symbol": ticker,
         "port_id": "port_dividends",
         "target_node": "node_pit_adjuster",
+        "event_category": "CORPORATE_ACTION",
         "event_type": "EX_DIV_AND_SPLIT" if stock_div > 0 else "EX_DIVIDEND_GAP",
         "severity": "INFO",
         "status": "ADJUSTED_BACKWARD_PROPORTIONAL",
@@ -242,6 +260,33 @@ def _simulate_raw_ohlcv_and_corp_action(
     return arrays, div_record, corp_action, audit_log
 
 
+def _make_missing_feed_log(
+    ticker: str,
+    miss_idx: int,
+    missing_date: str,
+    suffix: str,
+    port_id: str,
+    status: str,
+    metric_observed: str,
+    action_taken: str,
+) -> Dict[str, Any]:
+    return {
+        "event_id": f"AUD_{ticker}_D{miss_idx + 1}_{suffix}",
+        "day_index": miss_idx + 1,
+        "date": missing_date,
+        "symbol": ticker,
+        "port_id": port_id,
+        "target_node": "node_pit_adjuster",
+        "event_category": "ANOMALY",
+        "event_type": "UPSTREAM_MISSING_FEED",
+        "severity": "WARNING",
+        "status": status,
+        "telemetry_mode": "BATCH_AUDIT_GATE",
+        "metric_observed": metric_observed,
+        "action_taken": action_taken,
+    }
+
+
 def _inject_missing_feed_event(
     ticker: str,
     cfg: Dict[str, Any],
@@ -268,45 +313,37 @@ def _inject_missing_feed_event(
         arrays["raw_volume"][miss_idx] = 0
         ohlc_imputed[miss_idx] = True
         logs.append(
-            {
-                "event_id": f"AUD_{ticker}_D{miss_idx + 1}_MI",
-                "day_index": miss_idx + 1,
-                "date": missing_date,
-                "symbol": ticker,
-                "port_id": "port_mi_index",
-                "target_node": "node_pit_adjuster",
-                "event_type": "UPSTREAM_MISSING_FEED",
-                "severity": "WARNING",
-                "status": "FROZEN_BAR_GATE_BLOCKED",
-                "telemetry_mode": "BATCH_AUDIT_GATE",
-                "metric_observed": "null_fields=['open','high','low','close','volume']",
-                "action_taken": (
+            _make_missing_feed_log(
+                ticker,
+                miss_idx,
+                missing_date,
+                "MI",
+                "port_mi_index",
+                "FROZEN_BAR_GATE_BLOCKED",
+                "null_fields=['open','high','low','close','volume']",
+                (
                     "Froze bar to T-1 close (O=H=L=C=prev_close, vol=0) preserving OHLC invariant; "
                     "flagged is_imputed=True & blocked T+1 Execution Gate."
                 ),
-            }
+            )
         )
 
     if miss_type in ("T86", "DUAL"):
         t86_imputed[miss_idx] = True
         logs.append(
-            {
-                "event_id": f"AUD_{ticker}_D{miss_idx + 1}_T86",
-                "day_index": miss_idx + 1,
-                "date": missing_date,
-                "symbol": ticker,
-                "port_id": "port_t86",
-                "target_node": "node_pit_adjuster",
-                "event_type": "UPSTREAM_MISSING_FEED",
-                "severity": "WARNING",
-                "status": "DEGRADED_GATE_BLOCKED",
-                "telemetry_mode": "BATCH_AUDIT_GATE",
-                "metric_observed": "null_fields=['foreign_net','trust_net','dealer_net']",
-                "action_taken": (
+            _make_missing_feed_log(
+                ticker,
+                miss_idx,
+                missing_date,
+                "T86",
+                "port_t86",
+                "DEGRADED_GATE_BLOCKED",
+                "null_fields=['foreign_net','trust_net','dealer_net']",
+                (
                     "Flagged is_t86_imputed=True (zero-filled placeholder) and froze T+1 Execution Gate "
                     "to prevent treating missing institutional feed as zero-flow signal."
                 ),
-            }
+            )
         )
 
     gate_blocked[miss_idx] = True
@@ -346,7 +383,8 @@ def _inject_volume_spike_event(
         "date": dates[spike_idx],
         "symbol": ticker,
         "port_id": "port_mi_index",
-        "target_node": "node_signal_audit",
+        "target_node": "node_dual_window_breaker",
+        "event_category": "ANOMALY",
         "event_type": "EXTREME_VOLUME_ANOMALY",
         "severity": "ALERT",
         "status": "GATE_BLOCKED_AUDIT_REVIEW",
@@ -366,134 +404,16 @@ def _inject_volume_spike_event(
     }
 
 
-def _generate_institutional_flows(
-    ticker: str,
-    cfg: Dict[str, Any],
-    dates: List[str],
-    ret_series: np.ndarray,
-    raw_volume: np.ndarray,
-    t86_imputed: np.ndarray,
-    rng: np.random.Generator,
-) -> pd.DataFrame:
-    """Generate reconciled T86 institutional flows realistically bounded relative to daily volume."""
-    raw_f = ret_series * raw_volume * 6.5 + rng.normal(0.0, cfg["base_v"] * 0.06, N_DAYS)
-    raw_t = 0.30 * raw_f + rng.normal(0.0, cfg["base_v"] * 0.03, N_DAYS)
-    raw_d = rng.normal(0.0, cfg["base_v"] * 0.02, N_DAYS)
-
-    foreign_net = np.round(np.clip(raw_f, -0.35 * raw_volume, 0.35 * raw_volume)).astype(int)
-    trust_net = np.round(np.clip(raw_t, -0.15 * raw_volume, 0.15 * raw_volume)).astype(int)
-    dealer_net = np.round(np.clip(raw_d, -0.10 * raw_volume, 0.10 * raw_volume)).astype(int)
-
-    zero_mask = t86_imputed | (raw_volume == 0)
-    foreign_net[zero_mask] = 0
-    trust_net[zero_mask] = 0
-    dealer_net[zero_mask] = 0
-
-    return pd.DataFrame(
-        {
-            "date": dates,
-            "day_index": np.arange(1, N_DAYS + 1),
-            "symbol": ticker,
-            "foreign_net": foreign_net,
-            "trust_net": trust_net,
-            "dealer_net": dealer_net,
-            "total_net": foreign_net + trust_net + dealer_net,
-            "is_t86_imputed": t86_imputed,
-            "reconciled": True,
-        }
-    )
-
-
-def _generate_broker_day(
-    ticker: str,
-    date_str: str,
-    day_idx: int,
-    vol_i: int,
-    close_i: float,
-    trend_bias: float,
-    rng: np.random.Generator,
-) -> List[Dict[str, Any]]:
-    """Generate 15 broker branch records for one day, strictly bounded by daily volume."""
-    if vol_i <= 0:
-        return [
-            {
-                "date": date_str,
-                "day_index": day_idx + 1,
-                "symbol": ticker,
-                "broker_id": brk,
-                "buy_lots": 0,
-                "sell_lots": 0,
-                "net_lots": 0,
-                "vwap": round(close_i, 2),
-                "is_warrant_hedge": bool(b_idx >= 13),
-                "is_day_trade": bool(b_idx == 14 and (day_idx % 4 == 0)),
-            }
-            for b_idx, brk in enumerate(BROKERS)
-        ]
-
-    raw_buys = np.zeros(len(BROKERS), dtype=float)
-    raw_sells = np.zeros(len(BROKERS), dtype=float)
-    for b_idx in range(len(BROKERS)):
-        if b_idx < 5:
-            net = rng.normal(0.015 * vol_i * (1.0 + 0.35 * trend_bias), 0.018 * vol_i)
-        elif b_idx < 10:
-            decay = max(0.25, 1.0 - 0.55 * np.sin(np.pi * (day_idx % 35) / 35.0))
-            net = rng.normal(-0.012 * vol_i * decay, 0.015 * vol_i)
-        else:
-            net = rng.normal(0.0, 0.010 * vol_i)
-        base_turn = max(2.0, abs(net) + rng.uniform(0.008, 0.025) * vol_i)
-        raw_buys[b_idx] = max(0.0, base_turn + max(net, 0.0))
-        raw_sells[b_idx] = max(0.0, base_turn + max(-net, 0.0))
-
-    max_agg = 0.85 * float(vol_i)
-    buy_scale = min(1.0, max_agg / max(1.0, float(raw_buys.sum())))
-    sell_scale = min(1.0, max_agg / max(1.0, float(raw_sells.sum())))
-
-    rows: List[Dict[str, Any]] = []
-    for b_idx, brk in enumerate(BROKERS):
-        buy_lots = int(np.floor(raw_buys[b_idx] * buy_scale))
-        sell_lots = int(np.floor(raw_sells[b_idx] * sell_scale))
-        rows.append(
-            {
-                "date": date_str,
-                "day_index": day_idx + 1,
-                "symbol": ticker,
-                "broker_id": brk,
-                "buy_lots": buy_lots,
-                "sell_lots": sell_lots,
-                "net_lots": buy_lots - sell_lots,
-                "vwap": round(close_i * (1.0 + rng.normal(0.0, 0.003)), 2),
-                "is_warrant_hedge": bool(b_idx >= 13),
-                "is_day_trade": bool(b_idx == 14 and (day_idx % 4 == 0)),
-            }
-        )
-    return rows
-
-
-def _generate_broker_rows(
-    ticker: str,
-    dates: List[str],
-    adj_close: np.ndarray,
-    ret_series: np.ndarray,
-    raw_volume: np.ndarray,
-    rng: np.random.Generator,
-) -> pd.DataFrame:
-    broker_rows: List[Dict[str, Any]] = []
-    for i, date_str in enumerate(dates):
-        trend_bias = 1.0 if ret_series[i] >= 0 else -1.0
-        broker_rows.extend(
-            _generate_broker_day(ticker, date_str, i, int(raw_volume[i]), float(adj_close[i]), trend_bias, rng)
-        )
-    return pd.DataFrame(broker_rows)
-
-
 def generate_synthetic_market(seed: int = SEED) -> SyntheticMarketBundle:
     """Deterministically generate 3 synthetic tickers x 120 trading days with staggered anomalies."""
     rng = np.random.default_rng(seed)
+    rng_aux = np.random.default_rng(seed + 1000)
     dates = _generate_trading_dates(N_DAYS)
 
     ohlcv_map: Dict[str, pd.DataFrame] = {}
     inst_map: Dict[str, pd.DataFrame] = {}
+    credit_sbl_map: Dict[str, pd.DataFrame] = {}
+    etf_flows_map: Dict[str, pd.DataFrame] = {}
     broker_map: Dict[str, pd.DataFrame] = {}
     dividends: List[Dict[str, Any]] = []
     corp_actions_map: Dict[str, List[Dict[str, Any]]] = {}
@@ -524,11 +444,6 @@ def generate_synthetic_market(seed: int = SEED) -> SyntheticMarketBundle:
                 "raw_low": arrays["raw_low"],
                 "raw_close": arrays["raw_close"],
                 "raw_volume": arrays["raw_volume"],
-                "open": arrays["raw_open"],
-                "high": arrays["raw_high"],
-                "low": arrays["raw_low"],
-                "close": arrays["raw_close"],
-                "volume": arrays["raw_volume"],
                 "is_imputed": is_imputed,
                 "ohlc_imputed": ohlc_imp,
                 "is_t86_imputed": t86_imp,
@@ -543,17 +458,21 @@ def generate_synthetic_market(seed: int = SEED) -> SyntheticMarketBundle:
         ohlcv_map[ticker] = df_ohlcv
 
         ret_series = pd.Series(df_ohlcv["adj_close"]).pct_change().fillna(0.0).to_numpy()
-        inst_map[ticker] = _generate_institutional_flows(
+        inst_map[ticker] = generate_institutional_flows(
             ticker, cfg, dates, ret_series, arrays["raw_volume"], t86_imp, rng
         )
-        broker_map[ticker] = _generate_broker_rows(
-            ticker, dates, df_ohlcv["adj_close"].to_numpy(dtype=float), ret_series, arrays["raw_volume"], rng
+        broker_map[ticker] = generate_broker_rows(
+            ticker, BROKERS, dates, arrays["raw_close"], ret_series, arrays["raw_volume"], rng
         )
+        credit_sbl_map[ticker] = generate_credit_sbl(ticker, cfg, dates, rng_aux)
+        etf_flows_map[ticker] = generate_etf_flows(ticker, cfg, dates, arrays["raw_volume"], rng_aux)
 
     return SyntheticMarketBundle(
         dates=dates,
         ohlcv=ohlcv_map,
         institutional=inst_map,
+        credit_sbl=credit_sbl_map,
+        etf_flows=etf_flows_map,
         brokers=broker_map,
         dividends=dividends,
         corporate_actions=corp_actions_map,

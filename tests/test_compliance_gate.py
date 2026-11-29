@@ -314,6 +314,111 @@ def test_strict_causal_operators_warmup_zero_var_and_no_masking_ceiling():
     assert ref["rolling_zscore"][20] is not None
 
 
+def test_audit_kpis_all_six_ports_and_event_semantics():
+    """Verify 6-port record validation (6,843 total) and clean anomaly vs corporate action separation."""
+    _, data = _load_bundle_raw_and_json()
+    kpis = data["audit_telemetry"]["kpis"]
+    by_port = kpis["records_by_port"]
+
+    expected_ports = {
+        "port_mi_index",
+        "port_t86",
+        "port_credit_sbl",
+        "port_etf_flows",
+        "port_bsr_chips",
+        "port_dividends",
+    }
+    assert set(by_port.keys()) == expected_ports
+    assert by_port["port_credit_sbl"] == 360
+    assert by_port["port_etf_flows"] == 360
+    assert by_port["port_dividends"] == 3
+    assert sum(by_port.values()) == 6843
+    assert kpis["total_records_checked"] == 6843
+    assert kpis["schema_pass_rate_pct"] == 100.0
+    assert kpis["anomalies_intercepted"] == 7
+    assert kpis["corporate_actions_reconciled"] == 3
+    assert kpis["total_audit_events"] == 10
+    assert kpis["fallback_recoveries"] == 4
+    assert kpis["outage_days"] == 3
+
+    logs = data["audit_telemetry"]["audit_logs"]
+    for log in logs:
+        if log["port_id"] == "port_dividends":
+            assert log["severity"] == "INFO"
+            assert log["event_category"] == "CORPORATE_ACTION"
+        else:
+            assert log["severity"] in ("WARNING", "ALERT")
+            assert log["event_category"] == "ANOMALY"
+
+
+def test_dag_geometry_pure_english_labels_and_schema_cleanliness():
+    """Verify pure English DAG node labels, 5-col geometry, short edge labels, and clean schema desc."""
+    _, data = _load_bundle_raw_and_json()
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    nodes = {n["id"]: n for n in data["lineage_dag"]["nodes"]}
+    edges = {e["id"]: e for e in data["lineage_dag"]["edges"]}
+
+    for n in nodes.values():
+        assert not cjk_re.search(n["label"]), f"CJK character found in node label: {n['label']}"
+        assert n["position"]["x"] in (0, 420, 840, 1260, 1680)
+
+    assert nodes["port_dividends"]["anomaly_ids"] == []
+    assert len(nodes["port_dividends"]["corporate_action_ids"]) == 3
+    assert len(nodes["node_dual_window_breaker"]["anomaly_ids"]) == 3
+
+    vol_schema = next(col for col in nodes["port_mi_index"]["schema"] if col["name"] == "volume")
+    assert "int64 — " not in vol_schema["desc"]
+    assert vol_schema["desc"].startswith("Lots (1,000 shares;")
+
+    assert edges["e11"]["source"] == "port_mi_index"
+    assert edges["e11"]["target"] == "node_dual_window_breaker"
+    for e in edges.values():
+        assert len(e["label"]) <= 16, f"Edge label too long (>16 chars): {e}"
+
+
+def test_zero_volume_frozen_bars_and_no_redundant_aliases():
+    """Negative test: frozen zero-volume days emit None (NEVER 0.0 or +1.0 PSE) and bars drop aliases."""
+    _, data = _load_bundle_raw_and_json()
+    for ticker, day_idx in (("SYN_01", 58), ("SYN_03", 71)):
+        bar = data["operator_series"][ticker]["series"][day_idx - 1]
+        assert bar["ohlc_imputed"] is True
+        assert bar["raw_volume"] == 0
+        assert bar["raw_daily_conc"] is None
+        assert bar["daily_sell_pressure"] is None
+        assert bar["bsr_conc"] is None, f"Frozen bar {ticker} D{day_idx} must not fabricate bsr_conc"
+        assert bar["passive_sell_exhaustion"] is None, f"Frozen bar {ticker} D{day_idx} must not fabricate +1.0 PSE"
+
+        ref = data["operator_series"][ticker]["operator_ref_w20"]
+        assert ref["bsr_conc"][day_idx - 1] is None
+        assert ref["passive_sell_exhaustion"][day_idx - 1] is None
+
+    for payload in data["operator_series"].values():
+        sample_bar = payload["series"][0]
+        for redundant_key in ("open", "high", "low", "close", "volume"):
+            assert redundant_key not in sample_bar, f"Redundant unadjusted alias key present: {redundant_key}"
+
+
+def test_broker_true_volume_weighted_vwap_and_day_trade_days():
+    """Verify broker avg_vwap matches true volume-weighted VWAP on raw_close scale and BRK_15 day_trade_days."""
+    _, data = _load_bundle_raw_and_json()
+    market = generate_synthetic_market(seed=SEED)
+
+    for ticker, payload in data["operator_series"].items():
+        df_brk = market.brokers[ticker]
+        profiles = {bp["broker_id"]: bp for bp in payload["broker_profiles"]}
+        assert profiles["BRK_15"]["day_trade_days"] > 0
+
+        for broker_id, grp in df_brk.groupby("broker_id"):
+            turnover = (grp["buy_lots"] + grp["sell_lots"]).to_numpy(dtype=float)
+            active = turnover > 0.0
+            expected_vwap = round(
+                float(np.sum(grp["vwap"].to_numpy(dtype=float)[active] * turnover[active]) / np.sum(turnover[active])),
+                2,
+            )
+            assert np.isclose(profiles[str(broker_id)]["avg_vwap"], expected_vwap, atol=1e-6)
+            assert profiles[str(broker_id)]["day_trade_days"] == int(grp["is_day_trade"].sum())
+
+
 if __name__ == "__main__":
     tests = [
         test_bundle_size_under_2mb,
@@ -325,6 +430,10 @@ if __name__ == "__main__":
         test_pit_invariance_under_future_corporate_action_perturbation,
         test_split_turnover_conservation,
         test_strict_causal_operators_warmup_zero_var_and_no_masking_ceiling,
+        test_audit_kpis_all_six_ports_and_event_semantics,
+        test_dag_geometry_pure_english_labels_and_schema_cleanliness,
+        test_zero_volume_frozen_bars_and_no_redundant_aliases,
+        test_broker_true_volume_weighted_vwap_and_day_trade_days,
     ]
     for fn in tests:
         fn()

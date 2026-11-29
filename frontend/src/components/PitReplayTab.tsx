@@ -1,7 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { CorporateAction, DailyRecord, PitSnapshot } from '../types';
-import { computePitAdjustedSeries, computeRollingZScore } from '../utils/scratch_operators';
+import {
+  computePitAdjustedSeries,
+  computePreExPvSummary,
+  computeRollingZScore,
+  computeSnappedYBounds,
+  getEdgeSafeLabelAlign,
+} from '../utils/scratch_operators';
 
 interface Props {
   symbol: string;
@@ -22,8 +28,8 @@ export const PitReplayTab: React.FC<Props> = ({
   const instanceRef = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
-    setTDay((prev) => Math.min(Math.max(prev, 5), series.length));
-  }, [series.length]);
+    setTDay(snapshot.boundary_days.ex_dividend_day);
+  }, [symbol, snapshot.boundary_days.ex_dividend_day]);
 
   const visiblePit = useMemo(
     () => computePitAdjustedSeries(series, corporateActions, tDay),
@@ -65,27 +71,22 @@ export const PitReplayTab: React.FC<Props> = ({
       return useAdjusted ? bar.adj_close : bar.raw_close;
     });
 
-    // Strict Zero-Lookahead Y-axis bounds derived ONLY from visible 1..tDay bars
-    const activeNums = visibleValues.filter((v): v is number => v !== null);
-    const minVal = Math.min(...activeNums);
-    const maxVal = Math.max(...activeNums);
-    const pad = Math.max((maxVal - minVal) * 0.08, 1.0);
-    const yMin = Number((minVal - pad).toFixed(2));
-    const yMax = Number((maxVal + pad).toFixed(2));
+    // Strict Zero-Lookahead Y-axis bounds derived ONLY from visible 1..tDay bars, snapped to clean integers
+    const { yMin, yMax } = computeSnappedYBounds(visibleValues);
+    const gateBlockedPoints = visiblePit
+      .filter((r) => r.gate_blocked)
+      .map((r) => ({
+        value: [r.day_index - 1, useAdjusted ? r.adj_close : r.raw_close],
+        reason: r.gate_block_reason ?? 'GATE_BLOCKED',
+      }));
 
+    const labelBase = { backgroundColor: '#161412', padding: [3, 6], borderRadius: 4, fontSize: 10 };
     const markLineData: Array<Record<string, unknown>> = [
       {
         xAxis: `D${tDay}`,
         name: 'T Cutoff',
         lineStyle: { color: '#f3c878', type: 'dashed', width: 2 },
-        label: {
-          formatter: `T Post-Market Cutoff (D${tDay})`,
-          color: '#f3c878',
-          backgroundColor: '#161412',
-          padding: [3, 6],
-          borderRadius: 4,
-          fontSize: 10,
-        },
+        label: { ...labelBase, position: 'insideEndTop', align: getEdgeSafeLabelAlign(tDay), formatter: `T Post-Market Cutoff (D${tDay})`, color: '#f3c878' },
       },
     ];
 
@@ -94,38 +95,21 @@ export const PitReplayTab: React.FC<Props> = ({
         xAxis: `D${nextRec.day_index}`,
         name: 'T+1 Open',
         lineStyle: { color: '#68b5b0', type: 'dotted', width: 1.8 },
-        label: {
-          position: 'insideEndBottom',
-          formatter: `T+1 Earliest Legal Execution (D${nextRec.day_index} Next Open)`,
-          color: '#68b5b0',
-          backgroundColor: '#161412',
-          padding: [3, 6],
-          borderRadius: 4,
-          fontSize: 10,
-        },
+        label: { ...labelBase, position: 'insideStartBottom', align: getEdgeSafeLabelAlign(nextRec.day_index), formatter: `T+1 Earliest Legal Execution (D${nextRec.day_index} Next Open)`, color: '#68b5b0' },
       });
     }
 
-    const markAreaData =
-      tDay < series.length
-        ? [
-            [
-              {
-                name: 'MASKED FUTURE HORIZON (> T · ZERO LOOKAHEAD)',
-                xAxis: `D${tDay + 1}`,
-                itemStyle: { color: 'rgba(22, 20, 18, 0.72)' },
-                label: {
-                  color: '#b5a998',
-                  fontSize: 11,
-                  fontFamily: 'JetBrains Mono, monospace',
-                  position: 'insideTop',
-                  distance: 14,
-                },
-              },
-              { xAxis: `D${series.length}` },
-            ],
-          ]
-        : [];
+    const markAreaData = tDay < series.length
+      ? [[
+          {
+            name: 'MASKED FUTURE HORIZON (> T · ZERO LOOKAHEAD)',
+            xAxis: `D${tDay + 1}`,
+            itemStyle: { color: 'rgba(22, 20, 18, 0.72)' },
+            label: { color: '#b5a998', fontSize: 11, fontFamily: 'JetBrains Mono, monospace', position: 'insideTop', distance: 14 },
+          },
+          { xAxis: `D${series.length}` },
+        ]]
+      : [];
 
     chart.setOption(
       {
@@ -167,6 +151,14 @@ export const PitReplayTab: React.FC<Props> = ({
             },
             markLine: { symbol: 'none', data: markLineData },
             markArea: { silent: true, data: markAreaData },
+          },
+          {
+            name: 'Gate-Blocked Day (<= T)',
+            type: 'scatter',
+            data: gateBlockedPoints,
+            symbol: 'diamond',
+            symbolSize: 8,
+            itemStyle: { color: '#d9534f', borderColor: '#161412', borderWidth: 1 },
           },
         ],
       },
@@ -274,7 +266,9 @@ export const PitReplayTab: React.FC<Props> = ({
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-parchment-muted">Z-Score Scale Invariance:</span>
+              <span className="text-parchment-muted">
+                {tDay < exEvent.day_index ? 'Scale Invariance:' : 'PIT ↔ Ref Parity:'}
+              </span>
               <span className="text-verified">
                 {zDrift !== null ? `Δ=${zDrift.toExponential(1)}` : '—'}
               </span>
@@ -300,7 +294,9 @@ export const PitReplayTab: React.FC<Props> = ({
           </div>
 
           <div className="p-3 rounded-lg bg-rock-code border border-rock-border space-y-1.5">
-            <div className="text-warn-gold font-semibold">Corporate Action &amp; Turnover Conservation</div>
+            <div className="text-warn-gold font-semibold">
+              Corporate Action &amp; Share-Split Volume Adjustment
+            </div>
             {!isExEventRevealed ? (
               <div className="text-parchment-muted">
                 [CONCEALED — FUTURE EVENT &gt; T] No corporate actions revealed up to D{tDay}. Historical
@@ -308,10 +304,13 @@ export const PitReplayTab: React.FC<Props> = ({
               </div>
             ) : (
               <>
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-2">
                   <span className="text-parchment-muted">Ex-Date (D{exEvent.day_index}):</span>
-                  <span>
-                    Cash {exEvent.cash_dividend.toFixed(2)} · Stock {exEvent.stock_dividend.toFixed(2)}
+                  <span className="text-right">
+                    Cash {exEvent.cash_dividend.toFixed(2)} · Stock{' '}
+                    {exEvent.stock_dividend > 0
+                      ? `${exEvent.stock_dividend.toFixed(2)} NTD (+${Math.round((exEvent.split_ratio - 1) * 100)}% split)`
+                      : '0.00 (no split)'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -320,15 +319,22 @@ export const PitReplayTab: React.FC<Props> = ({
                     {exEvent.price_adj_factor.toFixed(6)} / {exEvent.vol_adj_factor.toFixed(2)}x
                   </span>
                 </div>
-                {preExBar && (
-                  <div className="flex justify-between pt-1 border-t border-rock-border/70">
-                    <span className="text-parchment-muted">D{preExBar.day_index} P×V (Raw vs Adj):</span>
-                    <span className="text-patina-bright">
-                      {Math.round(preExBar.raw_close * preExBar.raw_volume).toLocaleString()} →{' '}
-                      {Math.round(preExBar.adj_close * preExBar.adj_volume).toLocaleString()}
-                    </span>
-                  </div>
-                )}
+                {preExBar && (() => {
+                  const { rawPV, adjPV, deltaPct } = computePreExPvSummary(preExBar);
+                  return (
+                    <div className="pt-1 border-t border-rock-border/70 space-y-0.5">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-parchment-muted">D{preExBar.day_index} P×V (Raw → Adj):</span>
+                        <span className="text-patina-bright">
+                          {rawPV.toLocaleString()} → {adjPV.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-parchment-muted text-right">
+                        ({deltaPct}% cash div yield; {exEvent.split_ratio.toFixed(2)}x split conserved)
+                      </div>
+                    </div>
+                  );
+                })()}
               </>
             )}
           </div>

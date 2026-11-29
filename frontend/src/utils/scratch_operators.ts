@@ -4,6 +4,50 @@ export const EPSILON = 1e-12;
 
 export type OperatorKey = 'rolling_zscore' | 'bsr_conc' | 'passive_sell_exhaustion';
 
+export interface OperatorUiConfig {
+  key: OperatorKey;
+  label: string;
+  allowShort: boolean;
+  defaultWindow: number;
+  defaultThreshold: number;
+  minThreshold: number;
+  maxThreshold: number;
+  stepThreshold: number;
+}
+
+export const OPERATOR_CONFIGS: Record<OperatorKey, OperatorUiConfig> = {
+  rolling_zscore: {
+    key: 'rolling_zscore',
+    label: 'Rolling Z-Score (shift(1), ddof=1)',
+    allowShort: true,
+    defaultWindow: 20,
+    defaultThreshold: 1.5,
+    minThreshold: 0.5,
+    maxThreshold: 3.5,
+    stepThreshold: 0.1,
+  },
+  bsr_conc: {
+    key: 'bsr_conc',
+    label: 'BSR Chip Concentration (%)',
+    allowShort: false,
+    defaultWindow: 10,
+    defaultThreshold: 4.0,
+    minThreshold: 1.0,
+    maxThreshold: 7.0,
+    stepThreshold: 0.25,
+  },
+  passive_sell_exhaustion: {
+    key: 'passive_sell_exhaustion',
+    label: 'Passive Selling Exhaustion (shift(1))',
+    allowShort: true,
+    defaultWindow: 10,
+    defaultThreshold: 0.35,
+    minThreshold: 0.1,
+    maxThreshold: 1.0,
+    stepThreshold: 0.05,
+  },
+};
+
 export interface PitAdjustedRecord {
   day_index: number;
   date: string;
@@ -53,6 +97,7 @@ export interface SignalEvaluation {
   cooldownSuppressedCount: number;
   gateSuppressed: GateSuppressedSignal[];
   evalCount: number;
+  unsettledCount: number;
   hitCount: number;
   longEvalCount: number;
   longHitCount: number;
@@ -119,8 +164,9 @@ export function computeRollingZScore(
 
 /**
  * Causal BSR Top-5 clean broker net concentration (F_BSR_Conc, %).
- * Matches showcase_exporter/operators.py compute_bsr_concentration.
- * Strictly warmup-aware rolling mean (min_periods=window -> null for i < window - 1).
+ * Matches showcase_exporter/operators.py compute_bsr_concentration:
+ * - If i < window - 1 or series[i].raw_daily_conc === null -> null (frozen/zero-volume day).
+ * - Otherwise arithmetic mean of non-null raw_daily_conc in [i - window + 1 .. i].
  */
 export function computeBsrConcentration(
   series: readonly Pick<DailyRecord, 'raw_daily_conc'>[],
@@ -133,11 +179,20 @@ export function computeBsrConcentration(
   const out: (number | null)[] = new Array(n).fill(null);
 
   for (let i = window - 1; i < n; i++) {
+    const current = series[i].raw_daily_conc;
+    if (current === null || !Number.isFinite(current)) continue;
+
     let sum = 0;
+    let count = 0;
     for (let j = i - window + 1; j <= i; j++) {
-      sum += series[j].raw_daily_conc;
+      const val = series[j].raw_daily_conc;
+      if (val !== null && Number.isFinite(val)) {
+        sum += val;
+        count++;
+      }
     }
-    const avg = sum / window;
+    if (count === 0) continue;
+    const avg = sum / count;
     out[i] = Number.isFinite(avg) ? roundTo(avg, 6) : null;
   }
   return out;
@@ -145,8 +200,10 @@ export function computeBsrConcentration(
 
 /**
  * Causal Passive Selling Exhaustion (F_PSE) against trailing [T-W..T-1] baseline.
- * Matches showcase_exporter/operators.py compute_passive_selling_exhaustion.
- * Emits null for warmup (i < window) or when trailing baseline < 1e-12.
+ * Matches showcase_exporter/operators.py compute_passive_selling_exhaustion:
+ * - If i < window or series[i].daily_sell_pressure === null -> null (frozen/zero-volume day).
+ * - Baseline is arithmetic mean of non-null daily_sell_pressure in [i - window .. i - 1].
+ * - Emits null when baseline is null or < 1e-12; otherwise clips to [-2, 2].
  */
 export function computePassiveSellExhaustion(
   series: readonly Pick<DailyRecord, 'daily_sell_pressure'>[],
@@ -159,14 +216,23 @@ export function computePassiveSellExhaustion(
   const out: (number | null)[] = new Array(n).fill(null);
 
   for (let i = window; i < n; i++) {
+    const current = series[i].daily_sell_pressure;
+    if (current === null || !Number.isFinite(current)) continue;
+
     let sum = 0;
+    let count = 0;
     for (let j = i - window; j < i; j++) {
-      sum += series[j].daily_sell_pressure;
+      const val = series[j].daily_sell_pressure;
+      if (val !== null && Number.isFinite(val)) {
+        sum += val;
+        count++;
+      }
     }
-    const baseline = sum / window;
+    if (count === 0) continue;
+    const baseline = sum / count;
     if (!Number.isFinite(baseline) || baseline < EPSILON) continue;
 
-    const ratio = 1.0 - series[i].daily_sell_pressure / baseline;
+    const ratio = 1.0 - current / baseline;
     if (!Number.isFinite(ratio)) continue;
     const clipped = Math.max(-2.0, Math.min(2.0, ratio));
     out[i] = roundTo(clipped, 6);
@@ -247,7 +313,8 @@ export function evaluateSignals(
   series: readonly DailyRecord[],
   values: readonly (number | null)[],
   threshold: number,
-  cooldownDays = 5
+  cooldownDays = 5,
+  allowShort = true
 ): SignalEvaluation {
   let rawLongCount = 0;
   let rawShortCount = 0;
@@ -262,7 +329,7 @@ export function evaluateSignals(
     if (val === null || !Number.isFinite(val)) continue;
 
     const isLong = val >= threshold;
-    const isShort = val <= -threshold;
+    const isShort = allowShort && val <= -threshold;
     if (!isLong && !isShort) continue;
 
     const direction: 'LONG' | 'SHORT' = isLong ? 'LONG' : 'SHORT';
@@ -318,6 +385,7 @@ export function evaluateSignals(
   }
 
   const evalCount = longEvalCount + shortEvalCount;
+  const unsettledCount = executableTrades.length - evalCount;
   const hitCount = longHitCount + shortHitCount;
   const executableLongCount = executableTrades.filter((t) => t.direction === 'LONG').length;
   const executableShortCount = executableTrades.length - executableLongCount;
@@ -332,6 +400,7 @@ export function evaluateSignals(
     cooldownSuppressedCount,
     gateSuppressed,
     evalCount,
+    unsettledCount,
     hitCount,
     longEvalCount,
     longHitCount,
@@ -339,7 +408,7 @@ export function evaluateSignals(
     shortHitCount,
     hitRateDisplay: formatHitRate(hitCount, evalCount),
     longHitRateDisplay: formatHitRate(longHitCount, longEvalCount),
-    shortHitRateDisplay: formatHitRate(shortHitCount, shortEvalCount),
+    shortHitRateDisplay: allowShort ? formatHitRate(shortHitCount, shortEvalCount) : 'N/A (Long-Only)',
   };
 }
 
@@ -362,4 +431,69 @@ export function computeMaxDrift(
     if (diff > maxDrift) maxDrift = diff;
   }
   return maxDrift;
+}
+
+/**
+ * Custom HTML formatter for the Tab 3 Operator Sandbox ECharts tooltip.
+ * Shows Date, Adj Close, Operator value (or WARMUP / NaN), Trade Action, and Gate Block Reason.
+ */
+export function formatSandboxTooltip(
+  index: number,
+  series: readonly DailyRecord[],
+  values: readonly (number | null)[],
+  operator: OperatorKey,
+  evalResult: SignalEvaluation
+): string {
+  const rec = series[index];
+  if (!rec) return '';
+  const opVal = values[index];
+  const trade = evalResult.executableTrades.find((t) => t.index === index);
+  const suppressed = evalResult.gateSuppressed.find((g) => g.index === index);
+  const blocked = isGateBlocked(rec);
+  const gateReason = suppressed?.reason ?? rec.gate_block_reason ?? (blocked ? 'UPSTREAM_COMPLIANCE_GATE_BLOCKED' : null);
+
+  const lines: string[] = [
+    `<div style="font-weight:600;color:#f3c878;margin-bottom:4px">D${rec.day_index} · ${rec.date}</div>`,
+    `<div>Adj Close: <strong style="color:#68b5b0">${rec.adj_close.toFixed(2)}</strong></div>`,
+    `<div>${operator}: <strong style="color:#f2eadf">${opVal !== null && Number.isFinite(opVal) ? opVal.toFixed(4) : 'WARMUP / NaN'}</strong></div>`,
+  ];
+
+  if (trade) {
+    const color = trade.direction === 'LONG' ? '#56ad96' : '#e8b45a';
+    lines.push(`<div>Trade Action: <strong style="color:${color}">EXECUTABLE ${trade.direction}</strong></div>`);
+  } else if (suppressed) {
+    lines.push(`<div>Trade Action: <strong style="color:#d9534f">SUPPRESSED ${suppressed.direction}</strong></div>`);
+  } else {
+    lines.push(`<div>Trade Action: <span style="color:#b5a998">—</span></div>`);
+  }
+
+  if (gateReason) {
+    lines.push(
+      `<div style="margin-top:3px;color:#d9534f">Gate Block Reason: <strong>${gateReason}</strong></div>`
+    );
+  }
+  return lines.join('');
+}
+
+export function computeSnappedYBounds(values: readonly (number | null)[]): { yMin: number; yMax: number } {
+  const activeNums = values.filter((v): v is number => v !== null);
+  const minVal = Math.min(...activeNums);
+  const maxVal = Math.max(...activeNums);
+  const pad = Math.max((maxVal - minVal) * 0.08, 1.0);
+  return { yMin: Math.floor(minVal - pad), yMax: Math.ceil(maxVal + pad) };
+}
+
+export function getEdgeSafeLabelAlign(dayIndex: number): 'left' | 'right' | 'center' {
+  if (dayIndex <= 15) return 'left';
+  if (dayIndex >= 105) return 'right';
+  return 'center';
+}
+
+export function computePreExPvSummary(
+  preExBar: Pick<PitAdjustedRecord, 'raw_close' | 'raw_volume' | 'adj_close' | 'adj_volume'>
+): { rawPV: number; adjPV: number; deltaPct: string } {
+  const rawPV = preExBar.raw_close * preExBar.raw_volume;
+  const adjPV = preExBar.adj_close * preExBar.adj_volume;
+  const deltaPct = rawPV > 0 ? (((adjPV - rawPV) / rawPV) * 100).toFixed(1) : '0.0';
+  return { rawPV: Math.round(rawPV), adjPV: Math.round(adjPV), deltaPct };
 }

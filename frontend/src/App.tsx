@@ -68,10 +68,14 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
             <span className="px-2.5 py-1 rounded-md bg-verified/15 text-verified border border-verified/40">
-              Schema Pass: {kpis.schema_pass_rate_pct.toFixed(1)}% ({kpis.total_records_checked.toLocaleString()})
+              Schema Pass: {kpis.schema_pass_rate_pct.toFixed(1)}% ({kpis.total_records_checked.toLocaleString()} ·{' '}
+              {Object.keys(kpis.records_by_port ?? {}).length} Ports)
             </span>
             <span className="px-2.5 py-1 rounded-md bg-warn-gold/15 text-gold-bright border border-gold-warm/45">
-              SYNTHETIC · SEED={bundle.metadata.seed}
+              Anomalies: {kpis.anomalies_intercepted} · Corp Actions: {kpis.corporate_actions_reconciled}
+            </span>
+            <span className="px-2.5 py-1 rounded-md bg-rock-card text-parchment border border-rock-border">
+              Fallback: {kpis.fallback_recoveries} ({kpis.outage_days} Outage Days)
             </span>
             <span className="px-2.5 py-1 rounded-md bg-patina/20 text-patina-bright border border-patina-bright/40">
               Anti-Lookahead: {kpis.anti_lookahead_verified ? 'VERIFIED' : 'PENDING'}
@@ -122,6 +126,7 @@ export default function App() {
             nodes={bundle.lineage_dag.nodes}
             edges={bundle.lineage_dag.edges}
             auditLogs={bundle.audit_telemetry.audit_logs}
+            recordsByPort={kpis.records_by_port}
           />
         )}
         {activeTab === 'pit' && activeSeries && activePit && (

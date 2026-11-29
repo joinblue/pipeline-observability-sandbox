@@ -4,8 +4,9 @@ import { BrokerProfile, DailyRecord, OperatorRefW20 } from '../types';
 import {
   computeMaxDrift,
   computeOperatorByKey,
-  computeRollingZScore,
   evaluateSignals,
+  formatSandboxTooltip,
+  OPERATOR_CONFIGS,
   OperatorKey,
 } from '../utils/scratch_operators';
 
@@ -33,23 +34,17 @@ export const OperatorSandboxTab: React.FC<Props> = ({
   const chartRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
 
+  const opConfig = OPERATOR_CONFIGS[operator];
+
   const values = useMemo(
     () => computeOperatorByKey(series, operator, windowSize),
     [series, operator, windowSize]
   );
 
   const evalResult = useMemo(
-    () => evaluateSignals(series, values, threshold, cooldownDays),
-    [series, values, threshold, cooldownDays]
+    () => evaluateSignals(series, values, threshold, cooldownDays, opConfig.allowShort),
+    [series, values, threshold, cooldownDays, opConfig.allowShort]
   );
-
-  const parityW20Drift = useMemo(() => {
-    const jsZ20 = computeRollingZScore(
-      series.map((r) => r.adj_close),
-      operatorRef.z_window
-    );
-    return computeMaxDrift(jsZ20, operatorRef.rolling_zscore);
-  }, [series, operatorRef]);
 
   const activeRefDrift = useMemo(() => {
     if (operator === 'rolling_zscore' && windowSize === operatorRef.z_window) {
@@ -96,6 +91,10 @@ export const OperatorSandboxTab: React.FC<Props> = ({
       axisLabel: { color: '#b5a998', fontSize: 10 },
     };
 
+    const markLineThresholds = opConfig.allowShort
+      ? [{ yAxis: threshold }, { yAxis: -threshold }]
+      : [{ yAxis: threshold }];
+
     chart.setOption(
       {
         backgroundColor: 'transparent',
@@ -104,6 +103,12 @@ export const OperatorSandboxTab: React.FC<Props> = ({
           backgroundColor: '#161412',
           borderColor: '#463f35',
           textStyle: { color: '#f2eadf', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' },
+          formatter: (params: unknown) => {
+            const list = Array.isArray(params) ? params : [params];
+            const first = list[0] as { dataIndex?: number } | undefined;
+            const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1;
+            return idx >= 0 ? formatSandboxTooltip(idx, series, values, operator, evalResult) : '';
+          },
         },
         legend: { top: 2, textStyle: { color: '#b5a998', fontSize: 10 } },
         axisPointer: { link: [{ xAxisIndex: 'all' }] },
@@ -119,7 +124,9 @@ export const OperatorSandboxTab: React.FC<Props> = ({
         series: [
           { name: `${symbol} Adj Close`, type: 'line', xAxisIndex: 0, yAxisIndex: 0, data: prices, showSymbol: false, lineStyle: { color: '#68b5b0', width: 2 } },
           { name: 'Executable Long', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: longPoints, symbol: 'triangle', symbolSize: 10, itemStyle: { color: '#56ad96' } },
-          { name: 'Executable Short', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: shortPoints, symbol: 'triangle', symbolRotate: 180, symbolSize: 10, itemStyle: { color: '#e8b45a' } },
+          ...(opConfig.allowShort
+            ? [{ name: 'Executable Short', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: shortPoints, symbol: 'triangle', symbolRotate: 180, symbolSize: 10, itemStyle: { color: '#e8b45a' } }]
+            : []),
           { name: 'SUPPRESSED / BLOCKED BY GATE', type: 'scatter', xAxisIndex: 0, yAxisIndex: 0, data: blockedPoints, symbol: GATE_X_SYMBOL, symbolSize: 12, itemStyle: { color: '#d9534f' } },
           {
             name: operator,
@@ -134,7 +141,7 @@ export const OperatorSandboxTab: React.FC<Props> = ({
               symbol: 'none',
               lineStyle: { color: '#68b5b0', type: 'dashed' },
               label: { color: '#b5a998', fontSize: 10 },
-              data: [{ yAxis: threshold }, { yAxis: -threshold }],
+              data: markLineThresholds,
             },
             markArea: {
               silent: true,
@@ -159,10 +166,7 @@ export const OperatorSandboxTab: React.FC<Props> = ({
     const onResize = () => chart.resize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [series, values, evalResult, threshold, operator, symbol, windowSize]);
-
-  const displayDrift = activeRefDrift ?? parityW20Drift;
-  const driftLabel = activeRefDrift !== null ? `Active W=${windowSize}` : `Ref Z W=${operatorRef.z_window}`;
+  }, [series, values, evalResult, threshold, operator, symbol, windowSize, opConfig.allowShort]);
 
   return (
     <div className="space-y-4">
@@ -173,15 +177,18 @@ export const OperatorSandboxTab: React.FC<Props> = ({
             value={operator}
             onChange={(e) => {
               const next = e.target.value as OperatorKey;
+              const cfg = OPERATOR_CONFIGS[next];
               setOperator(next);
-              setWindowSize(next === 'rolling_zscore' ? 20 : 10);
-              setThreshold(next === 'rolling_zscore' ? 1.5 : next === 'bsr_conc' ? 4.0 : 0.35);
+              setWindowSize(cfg.defaultWindow);
+              setThreshold(cfg.defaultThreshold);
             }}
             className="w-full bg-rock-code border border-rock-border rounded-lg px-3 py-2 text-xs font-mono text-gold-bright focus:outline-none focus:border-gold-warm"
           >
-            <option value="rolling_zscore">Rolling Z-Score (shift(1), ddof=1)</option>
-            <option value="bsr_conc">BSR Chip Concentration (%)</option>
-            <option value="passive_sell_exhaustion">Passive Selling Exhaustion (shift(1))</option>
+            {Object.values(OPERATOR_CONFIGS).map((cfg) => (
+              <option key={cfg.key} value={cfg.key}>
+                {cfg.label}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -202,14 +209,14 @@ export const OperatorSandboxTab: React.FC<Props> = ({
 
         <div>
           <label className="text-xs font-mono text-parchment-muted flex justify-between mb-1.5">
-            <span>Signal Threshold (±)</span>
+            <span>Signal Threshold ({opConfig.allowShort ? '±' : '+'})</span>
             <span className="text-gold-bright">{threshold.toFixed(2)}</span>
           </label>
           <input
             type="range"
-            min={0.2}
-            max={operator === 'bsr_conc' ? 12.0 : 3.0}
-            step={0.1}
+            min={opConfig.minThreshold}
+            max={opConfig.maxThreshold}
+            step={opConfig.stepThreshold}
             value={threshold}
             onChange={(e) => setThreshold(Number(e.target.value))}
             className="w-full accent-gold-warm cursor-pointer"
@@ -243,7 +250,7 @@ export const OperatorSandboxTab: React.FC<Props> = ({
           <div className="text-[11px] text-parchment-muted">Raw Exceedances</div>
           <div className="text-xl font-bold text-parchment mt-1">{evalResult.rawTotalCount}</div>
           <div className="text-[10px] text-parchment-muted mt-0.5">
-            L:{evalResult.rawLongCount} · S:{evalResult.rawShortCount}
+            L:{evalResult.rawLongCount} · S:{opConfig.allowShort ? evalResult.rawShortCount : 'N/A (Long-Only)'}
           </div>
         </div>
 
@@ -253,7 +260,7 @@ export const OperatorSandboxTab: React.FC<Props> = ({
             {evalResult.executableTrades.length}
           </div>
           <div className="text-[10px] text-parchment-muted mt-0.5">
-            L:{evalResult.executableLongCount} · S:{evalResult.executableShortCount} · Deduped:{evalResult.cooldownSuppressedCount}
+            L:{evalResult.executableLongCount} · S:{opConfig.allowShort ? evalResult.executableShortCount : 'N/A'} · Deduped:{evalResult.cooldownSuppressedCount}
           </div>
         </div>
 
@@ -268,20 +275,30 @@ export const OperatorSandboxTab: React.FC<Props> = ({
         </div>
 
         <div className="rounded-lg netark-kpi-card p-3">
-          <div className="text-[11px] text-parchment-muted">T+1 Open → T+5 Close Hit</div>
+          <div className="text-[11px] text-parchment-muted">T+5 Forward Hit Rate</div>
           <div className="text-xl font-bold text-verified mt-1">{evalResult.hitRateDisplay}</div>
           <div className="text-[10px] text-parchment-muted mt-0.5">
-            L:{evalResult.longHitRateDisplay} · S:{evalResult.shortHitRateDisplay} (N={evalResult.evalCount})
+            L:{evalResult.longHitRateDisplay} · S:{evalResult.shortHitRateDisplay}
+          </div>
+          <div className="text-[10px] text-parchment-muted">
+            N={evalResult.evalCount} settled
+            {evalResult.unsettledCount > 0 ? ` · ${evalResult.unsettledCount} open tail` : ''}
           </div>
         </div>
 
         <div className="rounded-lg netark-kpi-card p-3">
           <div className="text-[11px] text-parchment-muted">Python ↔ JS Max Drift</div>
           <div className="text-xl font-bold text-gold-bright mt-1">
-            {Number.isFinite(displayDrift) ? displayDrift.toExponential(1) : 'ERR'}
+            {activeRefDrift === null ? '—' : Number.isFinite(activeRefDrift) ? activeRefDrift.toExponential(1) : 'ERR'}
           </div>
-          <div className="text-[10px] text-verified mt-0.5">
-            {driftLabel} · {displayDrift < 1e-5 ? 'PARITY < 1e-5' : 'DRIFT ALERT'}
+          <div
+            className={`text-[10px] mt-0.5 ${
+              activeRefDrift === null ? 'text-parchment-muted' : activeRefDrift < 1e-5 ? 'text-verified' : 'text-danger-red'
+            }`}
+          >
+            {activeRefDrift !== null
+              ? `Ref W=${windowSize} · ${activeRefDrift < 1e-5 ? 'PARITY < 1e-5' : 'DRIFT ALERT'}`
+              : `Custom Window (W=${windowSize} · JS Causal Engine)`}
           </div>
         </div>
       </div>
@@ -293,7 +310,7 @@ export const OperatorSandboxTab: React.FC<Props> = ({
 
         <div className="lg:col-span-4 rounded-xl netark-section-card p-4 max-h-[462px] overflow-y-auto">
           <h4 className="text-xs font-mono uppercase tracking-wider text-parchment-muted mb-2">
-            Synthetic Broker Net Flows (BRK_01 ~ BRK_15)
+            120D Cumulative Broker Net Flows (BRK_01 ~ BRK_15 · Vol-Weighted Raw VWAP)
           </h4>
           <table className="w-full text-xs font-mono">
             <thead className="text-parchment-muted border-b border-rock-border">
@@ -310,6 +327,11 @@ export const OperatorSandboxTab: React.FC<Props> = ({
                     {b.broker_id}
                     {b.is_warrant_hedge && (
                       <span className="ml-1.5 text-[10px] text-archived">[Hedge]</span>
+                    )}
+                    {b.day_trade_days > 0 && (
+                      <span className="ml-1.5 text-[10px] text-gold-bright">
+                        [Day-Trade: {b.day_trade_days}d]
+                      </span>
                     )}
                   </td>
                   <td

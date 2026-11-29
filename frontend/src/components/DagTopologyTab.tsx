@@ -16,6 +16,7 @@ interface Props {
   nodes: DagNodeSpec[];
   edges: DagEdgeSpec[];
   auditLogs: AuditLog[];
+  recordsByPort?: Record<string, number>;
 }
 
 const LAYER_COLORS: Record<DagNodeLayer, string> = {
@@ -70,7 +71,7 @@ const DagCanvas: React.FC<CanvasProps> = ({ rfNodes, rfEdges, onSelect }) => {
   );
 };
 
-export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => {
+export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs, recordsByPort }) => {
   const [selectedId, setSelectedId] = useState<string>(nodes[0]?.id ?? 'port_mi_index');
 
   const selectedNode = useMemo(
@@ -84,11 +85,18 @@ export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => 
     return auditLogs.filter((log) => idSet.has(log.event_id));
   }, [selectedNode, auditLogs]);
 
+  const nodeCorpActions = useMemo(() => {
+    if (!selectedNode) return [];
+    const idSet = new Set(selectedNode.corporate_action_ids ?? []);
+    return auditLogs.filter((log) => idSet.has(log.event_id));
+  }, [selectedNode, auditLogs]);
+
   const rfNodes: Node[] = useMemo(
     () =>
       nodes.map((n) => {
         const accent = LAYER_COLORS[n.layer] ?? '#d99f4e';
         const isSelected = n.id === selectedId;
+        const corpCount = n.corporate_action_ids?.length ?? 0;
         return {
           id: n.id,
           position: n.position,
@@ -97,25 +105,32 @@ export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => 
           data: {
             label: (
               <div className="text-left px-2 py-1">
-                <div className="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider text-parchment-muted">
+                <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono uppercase tracking-wider text-parchment-muted">
                   <span style={{ color: accent }}>{n.layer}</span>
-                  {n.anomaly_ids.length > 0 && (
-                    <span className="px-1.5 py-0.5 rounded bg-warn-gold/15 text-gold-bright border border-gold-warm/45">
-                      {n.anomaly_ids.length} Events
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1">
+                    {n.anomaly_ids.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-warn-gold/15 text-gold-bright border border-gold-warm/45">
+                        {n.anomaly_ids.length} Anom
+                      </span>
+                    )}
+                    {corpCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-patina/20 text-patina-bright border border-patina-bright/40">
+                        {corpCount} Corp
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="text-xs font-semibold text-parchment mt-1 leading-snug">
                   {n.label}
                 </div>
-                <div className="text-[10px] font-mono text-parchment-muted truncate max-w-[215px] mt-0.5">
+                <div className="text-[10px] font-mono text-parchment-muted truncate max-w-[208px] mt-0.5">
                   {n.storage_path}
                 </div>
               </div>
             ),
           },
           style: {
-            width: 256,
+            width: 248,
             background: isSelected ? '#2f2b25' : '#25221e',
             border: isSelected ? `2px solid ${accent}` : '1px solid #463f35',
             borderTop: `2px solid ${accent}`,
@@ -132,7 +147,7 @@ export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => 
   const rfEdges: Edge[] = useMemo(
     () =>
       edges.map((e) => {
-        const isAuditEdge = e.id === 'e11' || e.id === 'e7' || e.id === 'e10';
+        const isAuditEdge = e.id === 'e11' || e.id === 'e10';
         const strokeColor = isAuditEdge ? '#d99f4e' : '#4d8f8b';
         return {
           id: e.id,
@@ -180,14 +195,21 @@ export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => 
                 <span style={{ color: LAYER_COLORS[selectedNode.layer] ?? '#f3c878' }}>
                   {selectedNode.layer} · {selectedNode.status}
                 </span>
-                <span className="px-1.5 py-0.5 rounded bg-rock-code border border-rock-border text-parchment-muted text-[10px]">
-                  {selectedNode.telemetry_mode}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {recordsByPort && selectedNode.id in recordsByPort && (
+                    <span className="px-1.5 py-0.5 rounded bg-patina/20 text-patina-bright border border-patina-bright/40 text-[10px]">
+                      {recordsByPort[selectedNode.id].toLocaleString()} rows
+                    </span>
+                  )}
+                  <span className="px-1.5 py-0.5 rounded bg-rock-code border border-rock-border text-parchment-muted text-[10px]">
+                    {selectedNode.telemetry_mode}
+                  </span>
+                </div>
               </div>
               <h3 className="text-base font-serif font-semibold text-parchment">
                 {selectedNode.label}
               </h3>
-              <p className="text-xs font-mono text-gold-bright bg-rock-code border border-rock-border rounded px-2 py-1 break-all">
+              <p className="text-xs font-mono text-gold-bright bg-rock-code border border-rock-border rounded px-2 py-1 whitespace-nowrap overflow-x-auto">
                 {selectedNode.storage_path}
               </p>
               <p className="text-xs text-parchment-muted pt-1">
@@ -228,9 +250,38 @@ export const DagTopologyTab: React.FC<Props> = ({ nodes, edges, auditLogs }) => 
               </div>
             </div>
 
+            {nodeCorpActions.length > 0 && (
+              <div>
+                <h4 className="text-xs font-mono uppercase tracking-wider text-patina-bright mb-2">
+                  Scheduled Corporate Actions ({nodeCorpActions.length})
+                </h4>
+                <div className="space-y-2">
+                  {nodeCorpActions.map((c) => (
+                    <div
+                      key={c.event_id}
+                      className="rounded-lg border border-patina-bright/35 bg-patina/10 p-2.5 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono">
+                        <span className="text-patina-bright font-semibold">
+                          D{c.day_index} · {c.symbol}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded border bg-patina/20 text-patina-bright border-patina-bright/45">
+                          {c.event_type}
+                        </span>
+                      </div>
+                      <div className="text-parchment font-mono text-[11px] break-words">
+                        {c.metric_observed}
+                      </div>
+                      <div className="text-parchment-muted text-[11px]">{c.action_taken}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div>
               <h4 className="text-xs font-mono uppercase tracking-wider text-parchment-muted mb-2">
-                Port-Specific Intercepted Anomalies ({nodeAnomalies.length})
+                Intercepted Anomalies ({nodeAnomalies.length})
               </h4>
               {nodeAnomalies.length === 0 ? (
                 <div className="text-xs text-verified bg-verified/10 border border-verified/35 rounded-lg p-2.5 font-mono">

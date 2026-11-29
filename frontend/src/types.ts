@@ -25,6 +25,7 @@ export interface DagNodeSpec {
   sla: string;
   schema: SchemaField[];
   anomaly_ids: string[];
+  corporate_action_ids: string[];
 }
 
 export interface DagEdgeSpec {
@@ -36,6 +37,7 @@ export interface DagEdgeSpec {
 
 export interface AuditLog {
   event_id: string;
+  event_category: 'ANOMALY' | 'CORPORATE_ACTION' | string;
   day_index: number;
   date: string;
   symbol: string;
@@ -93,11 +95,6 @@ export interface DailyRecord {
   raw_low: number;
   raw_close: number;
   raw_volume: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume: number;
   adj_open: number;
   adj_high: number;
   adj_low: number;
@@ -109,8 +106,8 @@ export interface DailyRecord {
   trust_net: number;
   dealer_net: number;
   total_net: number;
-  raw_daily_conc: number;
-  daily_sell_pressure: number;
+  raw_daily_conc: number | null;
+  daily_sell_pressure: number | null;
   rolling_zscore: number | null;
   bsr_conc: number | null;
   passive_sell_exhaustion: number | null;
@@ -133,6 +130,7 @@ export interface BrokerProfile {
   net_lots: number;
   avg_vwap: number;
   is_warrant_hedge: boolean;
+  day_trade_days: number;
 }
 
 export interface TickerOperatorSeries {
@@ -196,8 +194,12 @@ export interface ShowcaseBundle {
     kpis: {
       schema_pass_rate_pct: number;
       total_records_checked: number;
+      records_by_port: Record<string, number>;
       anomalies_intercepted: number;
+      corporate_actions_reconciled: number;
+      total_audit_events?: number;
       fallback_recoveries: number;
+      outage_days: number;
       anti_lookahead_verified: boolean;
       synthetic_mode: boolean;
     };
